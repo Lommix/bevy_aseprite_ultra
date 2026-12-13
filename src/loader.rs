@@ -208,6 +208,7 @@ impl AssetLoader for AsepriteLoader {
         let mut frame_images = Vec::new();
         let mut atlas_builder = TextureAtlasBuilder::default();
         atlas_builder.max_size(UVec2::splat(4096));
+        atlas_builder.padding(UVec2::splat(2));
 
         let mut images = Vec::new();
 
