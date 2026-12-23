@@ -1,3 +1,8 @@
+## dev
+
+- new: `AssetServer::load_aseprite_layers` loads multiple layer selections from
+  the same file.
+
 ## 0.10.0
 
 - new: per-asset layer selection. `AsepriteLoaderSettings::layer_selection`

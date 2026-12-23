@@ -4,21 +4,22 @@ use aseprite_loader::{
     loader::{AsepriteFile, LayerSelection},
 };
 use bevy::{
-    asset::{io::Reader, AssetLoader, RenderAssetUsages},
+    asset::{io::Reader, AssetLoader, AssetPath, LoadContext, RenderAssetUsages},
     image::ImageSampler,
-    platform::collections::HashMap,
+    platform::collections::{HashMap, HashSet},
     prelude::*,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
     sprite::Anchor,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 use uuid::Uuid;
 
 pub struct AsepriteLoaderPlugin;
 impl Plugin for AsepriteLoaderPlugin {
     fn build(&self, app: &mut App) {
         app.init_asset::<Aseprite>();
-        app.register_asset_loader(AsepriteLoader);
+        app.register_asset_loader(AsepriteLoader::default());
     }
 }
 
@@ -124,7 +125,9 @@ fn nine_patch_to_texture_slicer(nine_patch: Vec4) -> TextureSlicer {
 }
 
 #[derive(Default, TypePath)]
-pub struct AsepriteLoader;
+pub struct AsepriteLoader {
+    requested_variants: Mutex<HashMap<AssetPath<'static>, HashSet<Vec<String>>>>,
+}
 
 /// Selects which layers are rendered into the atlas on load.
 ///
@@ -161,6 +164,8 @@ pub struct AsepriteLoaderSettings {
     /// Which layers to render into the atlas.
     #[serde(default)]
     pub layer_selection: LayerSelectionSetting,
+    #[serde(skip)]
+    pub variant_layers: Option<Vec<String>>,
 }
 
 impl Default for AsepriteLoaderSettings {
@@ -168,8 +173,40 @@ impl Default for AsepriteLoaderSettings {
         Self {
             sampler: ImageSampler::nearest(),
             layer_selection: LayerSelectionSetting::Visible,
+            variant_layers: None,
         }
     }
+}
+
+pub trait LoadAsepriteLayers {
+    fn load_aseprite_layers<'a>(
+        &self,
+        path: impl Into<AssetPath<'a>>,
+        layers: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Handle<Aseprite>;
+}
+
+impl LoadAsepriteLayers for AssetServer {
+    fn load_aseprite_layers<'a>(
+        &self,
+        path: impl Into<AssetPath<'a>>,
+        layers: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Handle<Aseprite> {
+        let mut layers = layers.into_iter().map(Into::into).collect::<Vec<String>>();
+        layers.sort_unstable();
+        layers.dedup();
+        let path = path.into().into_owned().with_label(variant_label(&layers));
+
+        self.load_builder()
+            .with_settings::<AsepriteLoaderSettings>(move |settings| {
+                settings.variant_layers = Some(layers.clone());
+            })
+            .load(path)
+    }
+}
+
+fn variant_label(sorted_layers: &[String]) -> String {
+    format!("layers{sorted_layers:?}")
 }
 
 impl AssetLoader for AsepriteLoader {
@@ -191,7 +228,70 @@ impl AssetLoader for AsepriteLoader {
 
         let raw = AsepriteFile::load(&bytes)?;
 
-        let layer_selection = match &settings.layer_selection {
+        let variants = match &settings.variant_layers {
+            Some(layers) => {
+                self.remember_variant(load_context.path(), layers);
+                vec![layers.clone()]
+            }
+            None => self.variants_in_use(load_context),
+        };
+
+        for layers in variants {
+            let label = variant_label(&layers);
+            let variant = Self::build_aseprite(
+                &raw,
+                &LayerSelectionSetting::Mask(layers),
+                &settings.sampler,
+                load_context,
+                format!("{label}/atlas_layout"),
+                format!("{label}/atlas_texture"),
+            )?;
+            load_context.add_labeled_asset(label, variant);
+        }
+
+        Self::build_aseprite(
+            &raw,
+            &settings.layer_selection,
+            &settings.sampler,
+            load_context,
+            "atlas_layout".into(),
+            "atlas_texture".into(),
+        )
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &["aseprite", "ase"]
+    }
+}
+
+impl AsepriteLoader {
+    fn remember_variant(&self, path: &AssetPath<'static>, layers: &[String]) {
+        self.requested_variants
+            .lock()
+            .unwrap()
+            .entry(path.clone())
+            .or_default()
+            .insert(layers.to_vec());
+    }
+
+    fn variants_in_use(&self, load_context: &LoadContext<'_>) -> Vec<Vec<String>> {
+        let mut requested_variants = self.requested_variants.lock().unwrap();
+        let Some(variants) = requested_variants.get_mut(load_context.path()) else {
+            return Vec::new();
+        };
+        variants.retain(|layers| load_context.has_labeled_asset(variant_label(layers)));
+        variants.iter().cloned().collect()
+    }
+
+    fn build_aseprite(
+        raw: &AsepriteFile,
+        layer_selection: &LayerSelectionSetting,
+        sampler: &ImageSampler,
+        load_context: &mut LoadContext<'_>,
+        layout_label: String,
+        texture_label: String,
+    ) -> Result<Aseprite, AsepriteError> {
+        let layer_selection = match layer_selection {
             LayerSelectionSetting::All => LayerSelection::All,
             LayerSelectionSetting::Visible => LayerSelection::Visible,
             LayerSelectionSetting::Mask(names) => {
@@ -219,7 +319,7 @@ impl AssetLoader for AsepriteLoader {
             raw.render_frame(index, buffer.as_mut_slice(), &layer_selection)?;
 
             let image = Image {
-                sampler: settings.sampler.clone(),
+                sampler: sampler.clone(),
                 ..Image::new(
                     Extent3d {
                         width: width as u32,
@@ -306,8 +406,8 @@ impl AssetLoader for AsepriteLoader {
             );
         });
 
-        let atlas_layout = load_context.add_labeled_asset("atlas_layout", layout);
-        let atlas_image = load_context.add_labeled_asset("atlas_texture", image);
+        let atlas_layout = load_context.add_labeled_asset(layout_label, layout);
+        let atlas_image = load_context.add_labeled_asset(texture_label, image);
 
         // ---------------------------- tags
         let mut tags = HashMap::new();
@@ -337,9 +437,5 @@ impl AssetLoader for AsepriteLoader {
             atlas_image,
             frame_indicies,
         })
-    }
-
-    fn extensions(&self) -> &[&str] {
-        &["aseprite", "ase"]
     }
 }

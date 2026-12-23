@@ -182,6 +182,35 @@ Unknown names are logged as a warning and ignored.
 
 With asset processing enabled, set the same option in the `.aseprite.meta` file.
 
+These settings apply once per file. Bevy ignores the settings of later loads
+while the file is already loaded.
+
+### Multiple layer selections from one file
+
+Use `load_aseprite_layers` to load the same file with different layers:
+
+```rust
+use bevy::prelude::*;
+use bevy_aseprite_ultra::prelude::*;
+
+fn load_players(server: Res<AssetServer>) -> [Handle<Aseprite>; 2] {
+    let with_helmet =
+        server.load_aseprite_layers("player.aseprite", ["base", "helmet", "Sunglasses"]);
+    let without_helmet = server.load_aseprite_layers("player.aseprite", ["base", "Sunglasses"]);
+    [with_helmet, without_helmet]
+}
+```
+
+Each selection has its own atlas. The same layers in any order return the same handle.
+Hot reloading updates the plain file and all layer variants in use.
+
+Limitations:
+
+- After a hot reload, layer variants use the sampler of the plain file.
+- Loading a variant also loads the plain file again with its default or `.meta`
+  settings. This replaces changes made to the plain file by `with_settings`.
+- Layer variants are not available for processed assets.
+
 ## Enable Asset Processing
 
 Simply enable asset processing in your `AssetPlugin` like so:
